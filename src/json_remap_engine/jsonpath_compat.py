@@ -11,6 +11,11 @@ from typing import Any
 from jsonpath_ng.ext import parse as jsonpath_parse
 
 from .path_utils import encode_pointer_token
+from .safe_filter import (
+    _evaluate_filter_condition,
+    extract_filter_condition,
+    has_complex_filter,
+)
 
 
 def _build_pointer_from_match(match: Any) -> str:
@@ -57,6 +62,29 @@ def _build_pointer_from_match(match: Any) -> str:
     # Encode each part properly
     encoded_parts = [encode_pointer_token(part) for part in pointer_parts]
     return "/" + "/".join(encoded_parts) if encoded_parts else ""
+
+
+def _translate_logical_operators(jsonpath: str) -> str:
+    """
+    Translate JavaScript-style logical operators to Python equivalents.
+
+    JavaScript jsonpath-plus uses: && and ||
+    Python jsonpath-ng uses: & and |
+
+    Args:
+        jsonpath: JSONPath expression with potential JS-style operators
+
+    Returns:
+        JSONPath expression with Python-style operators
+    """
+    # Replace && with & (but not already-single &)
+    # Use negative lookbehind and lookahead to avoid replacing single &
+    result = re.sub(r"&&", "&", jsonpath)
+
+    # Replace || with |
+    result = re.sub(r"\|\|", "|", result)
+
+    return result
 
 
 def _translate_comma_indices(jsonpath: str) -> list[str]:
@@ -113,8 +141,15 @@ def evaluate_jsonpath(
     Returns:
         List of results (pointers or values)
     """
-    # Translate comma-separated indices to multiple expressions
-    expressions = _translate_comma_indices(jsonpath)
+    # Check if this has a complex filter with && that needs safe evaluation
+    if has_complex_filter(jsonpath):
+        return _evaluate_complex_filter(jsonpath, document, result_type)
+
+    # First, translate logical operators (&&, ||) to Python equivalents (&, |)
+    translated_jsonpath = _translate_logical_operators(jsonpath)
+
+    # Then translate comma-separated indices to multiple expressions
+    expressions = _translate_comma_indices(translated_jsonpath)
 
     all_results = []
     for expr_str in expressions:
@@ -150,6 +185,86 @@ def evaluate_jsonpath(
             unique_results.append(item)
 
     return unique_results
+
+
+def _evaluate_complex_filter(
+    jsonpath: str, document: Any, result_type: str = "pointer"
+) -> list[Any]:
+    """
+    Evaluate a JSONPath with complex filter using safe Python evaluation.
+
+    This handles expressions like:
+    $.items[?(@.a && @.a.b && @.a.b.c == 'value')].property
+
+    Args:
+        jsonpath: JSONPath with complex filter
+        document: The document to query
+        result_type: "pointer" or "value"
+
+    Returns:
+        List of results
+    """
+    # Extract the filter condition, base path, and suffix
+    filter_condition, base_path, suffix = extract_filter_condition(jsonpath)
+
+    if not filter_condition:
+        # No filter, use normal evaluation
+        return evaluate_jsonpath(jsonpath, document, result_type)
+
+    # Evaluate the base path without filter to get candidates
+    try:
+        base_expr = jsonpath_parse(base_path)
+        base_matches = base_expr.find(document)
+    except Exception:
+        return []
+
+    results = []
+
+    for base_match in base_matches:
+        # Get the array/collection
+        collection = base_match.value
+        if not isinstance(collection, list):
+            continue
+
+        # Manually filter items using safe evaluation
+        for idx, item in enumerate(collection):
+            if _evaluate_filter_condition(item, filter_condition):
+                # This item matches the filter
+                if suffix:
+                    # Navigate to the suffix property
+                    suffix_path = suffix.lstrip(".")
+                    current = item
+                    for part in suffix_path.split("."):
+                        if isinstance(current, dict) and part in current:
+                            current = current[part]
+                        else:
+                            current = None
+                            break
+
+                    if current is not None:
+                        if result_type == "pointer":
+                            # Build pointer: base_path/index/suffix
+                            base_pointer = _build_pointer_from_match(base_match)
+                            full_pointer = f"{base_pointer}/{idx}"
+                            if suffix_path:
+                                suffix_encoded = "/".join(
+                                    encode_pointer_token(p)
+                                    for p in suffix_path.split(".")
+                                )
+                                full_pointer = f"{full_pointer}/{suffix_encoded}"
+                            results.append(full_pointer)
+                        else:
+                            results.append(current)
+                else:
+                    # No suffix, return the item itself
+                    if result_type == "pointer":
+                        base_pointer = _build_pointer_from_match(base_match)
+                        full_pointer = f"{base_pointer}/{idx}"
+                        results.append(full_pointer)
+                    else:
+                        results.append(item)
+
+    return results
 
 
 __all__ = [
