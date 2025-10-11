@@ -10,6 +10,54 @@ from typing import Any
 
 from jsonpath_ng.ext import parse as jsonpath_parse
 
+from .path_utils import encode_pointer_token
+
+
+def _build_pointer_from_match(match: Any) -> str:
+    """Build a JSON Pointer from a JSONPath match object."""
+    # Use full_path to get the complete path from root
+    current = match.full_path if hasattr(match, "full_path") else match.path
+    pointer_parts = []
+
+    # Collect all path elements by traversing left
+    elements = []
+    while current is not None:
+        elements.append(current)
+        if hasattr(current, "left"):
+            current = current.left
+        else:
+            break
+
+    # Reverse to get root-to-leaf order
+    elements.reverse()
+
+    # Extract field names and indices from each element
+    for element in elements:
+        if hasattr(element, "fields"):
+            # Fields object - add all field names
+            for field in element.fields:
+                pointer_parts.append(str(field))
+        elif hasattr(element, "field"):
+            # Single field
+            pointer_parts.append(str(element.field))
+        elif hasattr(element, "index"):
+            # Array index
+            pointer_parts.append(str(element.index))
+        elif hasattr(element, "right"):
+            # Child object - process the right side
+            right = element.right
+            if hasattr(right, "fields"):
+                for field in right.fields:
+                    pointer_parts.append(str(field))
+            elif hasattr(right, "field"):
+                pointer_parts.append(str(right.field))
+            elif hasattr(right, "index"):
+                pointer_parts.append(str(right.index))
+
+    # Encode each part properly
+    encoded_parts = [encode_pointer_token(part) for part in pointer_parts]
+    return "/" + "/".join(encoded_parts) if encoded_parts else ""
+
 
 def _translate_comma_indices(jsonpath: str) -> list[str]:
     """
@@ -75,8 +123,6 @@ def evaluate_jsonpath(
 
         if result_type == "pointer":
             # Build pointers from matches
-            from .transformer import _build_pointer_from_match
-
             for match in matches:
                 pointer = _build_pointer_from_match(match)
                 all_results.append(pointer)
