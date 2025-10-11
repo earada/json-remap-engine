@@ -130,7 +130,10 @@ This package uses [uv](https://docs.astral.sh/uv/) for dependency management.
 
 ```bash
 # Install dependencies
-uv sync
+uv sync --extra dev
+
+# Run tests
+uv run pytest tests/ -v
 
 # Run example
 uv run main.py
@@ -141,4 +144,4 @@ uv build
 
 ## License
 
-MIT
+MIT - See [LICENSE](LICENSE) file for details.
