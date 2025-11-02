@@ -12,10 +12,10 @@ from .path_utils import (
     encode_pointer_token,
     simple_json_path_to_pointer,
 )
-from .rules import MoveRule, RemoveRule, ReplaceRule, Rule
+from .rules import MoveRule, RemoveRule, RenameRule, ReplaceRule, Rule
 
 
-Op = Literal["remove", "replace", "move"]
+Op = Literal["remove", "replace", "move", "rename"]
 
 
 class JsonPatchRemove(TypedDict):
@@ -423,6 +423,116 @@ def _resolve_target_pointer(document: Any, rule: MoveRule) -> str | None:
     raise ValueError("Target must start with '/' for JSONPointer or '$' for JSONPath")
 
 
+def _resolve_rename_target_pointer(
+    document: Any, pointer: str, rule: RenameRule
+) -> str | None:
+    """
+    Resolve the target pointer for a rename operation.
+
+    Rename operations change the key name of an object property in-place.
+    The target can be a literal string or a JSONPath expression evaluated
+    against the parent object.
+
+    Args:
+        document: The working document
+        pointer: JSON Pointer to the property being renamed
+        rule: The rename rule
+
+    Returns:
+        New pointer with updated key, or None if operation should be skipped
+
+    Raises:
+        ValueError: For invalid rename operations (root, arrays, collisions, etc.)
+    """
+    parent, key = _get_parent_context(document, pointer)
+
+    # Validation: can't rename root or array elements
+    if parent is None or key is None:
+        raise ValueError("Cannot rename the root document")
+
+    if isinstance(parent, list):
+        raise ValueError("Rename operations can only target object properties")
+
+    # Get and validate target
+    trimmed_target = (rule.get("target", "")).strip()
+    if not trimmed_target:
+        if rule.get("allowEmptyValue"):
+            return None
+        raise ValueError("Rename operations require a target key or JSONPath")
+
+    # Helper to validate and coerce key values
+    def coerce_key(value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Rename target must resolve to a string key")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Rename target must be a non-empty string")
+        return normalized
+
+    # Determine next key based on targetMode
+    target_mode = rule.get("targetMode", "auto")
+    next_key: str | None = None
+
+    if target_mode == "literal":
+        # Literal mode: use target string directly
+        next_key = coerce_key(trimmed_target)
+
+    elif target_mode == "jsonpath" or trimmed_target.startswith("$") or trimmed_target.startswith("@"):
+        # JSONPath mode: evaluate against parent object
+        try:
+            from .jsonpath_compat import evaluate_jsonpath
+            resolved = evaluate_jsonpath(trimmed_target, parent, result_type="value")
+
+            # Filter out undefined values
+            defined_values = [v for v in resolved if v is not None]
+
+            if len(defined_values) == 0:
+                if rule.get("allowEmptyValue"):
+                    return None
+                raise ValueError(
+                    f"Expected JSONPath '{rule['target']}' to resolve to exactly one string key, "
+                    f"but received 0 results"
+                )
+
+            if len(defined_values) != 1:
+                raise ValueError(
+                    f"Expected JSONPath '{rule['target']}' to resolve to exactly one string key, "
+                    f"but received {len(defined_values)} results"
+                )
+
+            next_key = coerce_key(defined_values[0])
+
+        except Exception as e:
+            if rule.get("allowEmptyValue") and "resolve to exactly one string key" in str(e):
+                return None
+            raise
+    else:
+        # Auto mode: treat as literal
+        next_key = coerce_key(trimmed_target)
+
+    if next_key is None:
+        return None
+
+    # Validate new key is safe
+    if next_key in UNSAFE_KEYS:
+        raise ValueError(f"Unsafe pointer segment '{next_key}' is not allowed")
+
+    # No-op if same name
+    if next_key == key:
+        return None
+
+    # Check for sibling key collision
+    if next_key in parent:
+        raise ValueError(f"Property '{next_key}' already exists on the target object")
+
+    # Build new pointer with replaced final token
+    parent_tokens = _split_pointer(pointer)[:-1]
+    next_pointer = _join_pointer([*parent_tokens, next_key])
+    _ensure_pointer_safety(next_pointer)
+
+    return next_pointer
+
+
 def _apply_operation(document: Any, operation: dict[str, Any]) -> Any:
     """Apply a JSON Patch operation to the document."""
     op = operation["op"]
@@ -576,6 +686,38 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
                     message = str(e)
                     rule_errors.append(
                         f"Rule {rule_index + 1} move target error: {message}"
+                    )
+
+            elif rule["op"] == "rename":
+                try:
+                    target_pointer = _resolve_rename_target_pointer(
+                        working_document, pointer, rule  # type: ignore
+                    )
+                    if target_pointer is None:
+                        suppress_no_op_warning = True
+                        continue
+
+                    # Note: diagnostics show 'rename' but JSON Patch uses 'move'
+                    operations.append(
+                        RuleOperationDiagnostic(
+                            matchIndex=match_index,
+                            pointer=pointer,
+                            op="rename",
+                            summary={"op": "move", "from": pointer, "path": target_pointer},
+                            status="skipped",
+                            message=None,
+                        )
+                    )
+                except Exception as e:
+                    message = str(e)
+                    if (
+                        rule.get("allowEmptyValue")
+                        and "resolve to exactly one string key" in message
+                    ):
+                        suppress_no_op_warning = True
+                        continue
+                    rule_errors.append(
+                        f"Rule {rule_index + 1} rename target error: {message}"
                     )
 
         if (

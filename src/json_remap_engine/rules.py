@@ -68,7 +68,25 @@ class MoveRule(_MoveRuleRequired, _MoveRuleOptional):
     op: Literal["move"]  # type: ignore[misc]
 
 
-Rule = RemoveRule | ReplaceRule | MoveRule
+class _RenameRuleRequired(_RuleBase):
+    """Rename rule with required target field."""
+
+    target: str
+
+
+class _RenameRuleOptional(TypedDict, total=False):
+    """Rename rule optional fields."""
+
+    targetMode: Literal["auto", "literal", "jsonpath"]
+
+
+class RenameRule(_RenameRuleRequired, _RenameRuleOptional):
+    """A rule that renames object properties in place."""
+
+    op: Literal["rename"]  # type: ignore[misc]
+
+
+Rule = RemoveRule | ReplaceRule | MoveRule | RenameRule
 
 
 def generate_rule_id() -> str:
@@ -186,13 +204,66 @@ def create_move_rule(
     )
 
 
+def create_rename_rule(
+    matcher: str,
+    target: str,
+    *,
+    id: str | None = None,
+    allow_empty_matcher: bool = False,
+    allow_empty_value: bool = False,
+    disabled: bool = False,
+    target_mode: Literal["auto", "literal", "jsonpath"] = "auto",
+) -> RenameRule:
+    """
+    Create a rename rule that relabels object properties in place.
+
+    Rename rules modify object keys without moving values. The operation is
+    represented as a JSON Patch 'move' operation for RFC 6902 compliance,
+    but diagnostics show 'rename' for clarity.
+
+    Args:
+        matcher: JSONPath expression to match object properties to rename
+        target: New key name (literal string or JSONPath expression)
+        id: Optional rule identifier (auto-generated if not provided)
+        allow_empty_matcher: Allow matcher to resolve to zero paths without warning
+        allow_empty_value: Allow target to resolve to zero paths without raising warnings
+        disabled: Start the rule disabled (returned in diagnostics but not executed)
+        target_mode: Force interpretation of target:
+            - "auto": Detect based on $ or @ prefix (JSONPath) vs plain string (literal)
+            - "literal": Always treat target as a literal key name
+            - "jsonpath": Always evaluate target as JSONPath against parent object
+
+    Returns:
+        A RenameRule dictionary
+
+    Example:
+        # Literal rename
+        create_rename_rule("$.user.name", "fullName")
+
+        # JSONPath-based rename (evaluate against parent object)
+        create_rename_rule("$.services[*].svc", "$.metadata.alias", target_mode="jsonpath")
+    """
+    return RenameRule(
+        id=id or generate_rule_id(),
+        matcher=matcher,
+        op="rename",
+        target=target,
+        allowEmptyMatcher=allow_empty_matcher,
+        allowEmptyValue=allow_empty_value,
+        disabled=disabled,
+        targetMode=target_mode,
+    )
+
+
 __all__ = [
     "Rule",
     "RemoveRule",
     "ReplaceRule",
     "MoveRule",
+    "RenameRule",
     "create_remove_rule",
     "create_replace_rule",
     "create_move_rule",
+    "create_rename_rule",
     "generate_rule_id",
 ]
