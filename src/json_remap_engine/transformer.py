@@ -3,7 +3,8 @@
 import copy
 import json
 from collections.abc import Sequence
-from typing import Any, Literal, TypedDict
+from enum import Enum
+from typing import Any, Literal, TypedDict, overload
 
 
 from .jsonpath_compat import evaluate_jsonpath
@@ -77,6 +78,56 @@ class TransformerResult(TypedDict):
     diagnostics: list[RuleDiagnostic]
     errors: list[str]
     warnings: list[str]
+
+
+class OutputEncoding(str, Enum):
+    """Output encoding formats for transformed documents.
+
+    Attributes:
+        JSON_PRETTY: Human-friendly JSON with indentation (default)
+        JSON_COMPACT: Minified JSON without whitespace
+        TOON: TOON text format (requires toon-llm package)
+    """
+
+    JSON_PRETTY = "json-pretty"
+    JSON_COMPACT = "json-compact"
+    TOON = "toon"
+
+
+# Human-readable descriptions for each encoding
+OUTPUT_ENCODING_DESCRIPTION: dict[OutputEncoding, str] = {
+    OutputEncoding.JSON_PRETTY: "Human-friendly JSON with indentation.",
+    OutputEncoding.JSON_COMPACT: "Minified JSON without whitespace.",
+    OutputEncoding.TOON: "TOON text format using the toon-llm library.",
+}
+
+
+class EncodedOutput(TypedDict):
+    """Extended transformer result with encoded output.
+
+    Attributes:
+        output: The encoded output string
+        encoding: The encoding format used
+        contentType: MIME type of the output
+    """
+
+    output: str
+    encoding: str
+    contentType: Literal["application/json", "text/plain"]
+
+
+class RunTransformerOptions(TypedDict, total=False):
+    """Options for run_transformer function.
+
+    Attributes:
+        encoding: Output encoding format (default: JSON_PRETTY)
+        jsonIndent: Indentation for pretty JSON (default: 2)
+        toonOptions: Options forwarded to TOON encoder
+    """
+
+    encoding: OutputEncoding
+    jsonIndent: int
+    toonOptions: dict[str, Any]
 
 
 # Unsafe keys that should never be used in JSON Pointer operations
@@ -550,16 +601,48 @@ def _apply_operation(document: Any, operation: dict[str, Any]) -> Any:
     return document
 
 
-def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult:
+@overload
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+) -> TransformerResult:
+    """Run transformer without encoding options."""
+    ...
+
+
+@overload
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+    options: RunTransformerOptions,
+) -> dict[str, Any]:  # TransformerResult & EncodedOutput
+    """Run transformer with encoding options."""
+    ...
+
+
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+    options: RunTransformerOptions | None = None,
+) -> TransformerResult | dict[str, Any]:
     """
     Run the JSON remapping transformer with the given rules.
 
     Args:
         input_data: The input document to transform
         rules: List of transformation rules to apply
+        options: Optional encoding and output options
 
     Returns:
-        TransformerResult with the transformed document and diagnostics
+        TransformerResult with transformed document and diagnostics.
+        If options provided, also includes encoded output string.
+
+    Example:
+        >>> from json_remap_engine import run_transformer, OutputEncoding
+        >>> result = run_transformer(data, rules, {
+        ...     "encoding": OutputEncoding.JSON_COMPACT
+        ... })
+        >>> print(result["output"])  # Minified JSON string
     """
     diagnostics: list[RuleDiagnostic] = []
     errors: list[str] = []
@@ -762,7 +845,8 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
         errors.extend(rule_errors)
         warnings.extend(rule_warnings)
 
-    return TransformerResult(
+    # Build base result
+    base_result = TransformerResult(
         ok=len(errors) == 0,
         document=working_document,
         operations=applied_operations,
@@ -770,6 +854,36 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
         errors=errors,
         warnings=warnings,
     )
+
+    # If options provided, add encoded output
+    if options is not None:
+        encoding = options.get("encoding", OutputEncoding.JSON_PRETTY)
+        json_indent = options.get("jsonIndent", 2)
+
+        if encoding == OutputEncoding.JSON_COMPACT:
+            output = json.dumps(working_document, separators=(",", ":"))
+            content_type: Literal["application/json", "text/plain"] = "application/json"
+        elif encoding == OutputEncoding.JSON_PRETTY:
+            output = json.dumps(working_document, indent=json_indent)
+            content_type = "application/json"
+        elif encoding == OutputEncoding.TOON:
+            from .toon import DEFAULT_TOON_OPTIONS, encode_to_toon
+
+            toon_options = options.get("toonOptions", DEFAULT_TOON_OPTIONS)
+            output = encode_to_toon(working_document, toon_options)
+            content_type = "text/plain"
+        else:
+            raise ValueError(f"Unknown encoding: {encoding}")
+
+        # Return extended result with encoded output
+        return {
+            **base_result,
+            "output": output,
+            "encoding": encoding.value,  # Convert enum to string
+            "contentType": content_type,
+        }
+
+    return base_result
 
 
 def format_patch(operations: list[dict[str, Any]], pretty: bool = True) -> str:
@@ -796,9 +910,14 @@ __all__ = [
     "RemoveRule",
     "ReplaceRule",
     "MoveRule",
+    "RenameRule",
     "RuleDiagnostic",
     "RuleOperationDiagnostic",
     "TransformerResult",
     "JsonPatchOperation",
     "Op",
+    "OutputEncoding",
+    "OUTPUT_ENCODING_DESCRIPTION",
+    "EncodedOutput",
+    "RunTransformerOptions",
 ]

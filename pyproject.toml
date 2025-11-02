@@ -1,6 +1,6 @@
 [project]
 name = "json-remap-engine"
-version = "0.2.0"
+version = "0.3.0"
 description = "JSONPath-driven remapping engine that produces JSON Patch operations."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,9 +11,9 @@ authors = [
     { name = "Eduardo Arada", email = "eduardo.arada@gamil.com" }
 ]
 license = { text = "MIT" }
-keywords = ["json", "jsonpath", "jsonpatch", "transform", "rules-engine"]
+keywords = ["json", "jsonpath", "jsonpatch", "transform", "rules-engine", "rename", "toon"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -23,6 +23,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+toon = [
+    "toon-llm>=1.0.0b6",
+]
 dev = [
     "pytest>=8.0.0",
 ]

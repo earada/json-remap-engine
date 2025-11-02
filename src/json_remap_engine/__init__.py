@@ -27,17 +27,27 @@ from .rules import (
     create_replace_rule,
     generate_rule_id,
 )
+from .toon import (
+    DEFAULT_TOON_OPTIONS,
+    TOON_AVAILABLE,
+    EncodeOptions,
+    encode_to_toon,
+)
 from .transformer import (
+    OUTPUT_ENCODING_DESCRIPTION,
+    EncodedOutput,
     JsonPatchOperation,
     Op,
+    OutputEncoding,
     RuleDiagnostic,
     RuleOperationDiagnostic,
+    RunTransformerOptions,
     TransformerResult,
     format_patch,
     run_transformer,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = [
     # Transformer
@@ -69,4 +79,13 @@ __all__ = [
     "simple_json_path_to_pointer",
     "decode_pointer_token",
     "encode_pointer_token",
+    # TOON encoding
+    "encode_to_toon",
+    "DEFAULT_TOON_OPTIONS",
+    "EncodeOptions",
+    "TOON_AVAILABLE",
+    "OutputEncoding",
+    "OUTPUT_ENCODING_DESCRIPTION",
+    "EncodedOutput",
+    "RunTransformerOptions",
 ]
