@@ -2,18 +2,20 @@
 
 A Python package providing a JSONPath-driven remapping engine that produces JSON Patch operations.
 
-This is the Python version of the [JavaScript json-remap-engine](../json-remap-engine-js) module, implementing the same interface and functionality.
+This is the Python version of the [JavaScript json-remap-engine](https://github.com/rahulpowar/json-remap-engine) module, implementing the same interface and functionality.
 
 ## Features
 
 - **100% JavaScript compatibility** - Same JSONPath syntax as the JavaScript version
 - Transform JSON documents using JSONPath-based rules
 - Generate JSON Patch operations (RFC 6902)
-- Support for remove, replace, and move operations
+- Support for remove, replace, move, and **rename** operations
 - **Comma-separated array indices** - `$.arr[1,3,5]` syntax fully supported
+- **Rename rules** - Rename object keys in-place with literal or JSONPath targets
+- **Multiple output formats** - JSON (pretty/compact) and TOON text format
 - Comprehensive diagnostics and error reporting
 - Type-safe rule creation helpers
-- Full test suite (20/20 tests passing)
+- Full test suite (34/34 tests passing)
 
 ## Installation
 
@@ -25,6 +27,9 @@ Or with pip:
 
 ```bash
 pip install json-remap-engine
+
+# Optional: for TOON text output support
+pip install toon-llm
 ```
 
 ## Quick Start
@@ -99,6 +104,7 @@ create_replace_rule("$.user.profile.settings.theme", "dark")
 - `create_remove_rule(matcher, **options)` - Create a rule to remove matched values
 - `create_replace_rule(matcher, value, **options)` - Create a rule to replace matched values
 - `create_move_rule(matcher, target, **options)` - Create a rule to move matched values
+- `create_rename_rule(matcher, target, **options)` - Create a rule to rename object properties
 
 ### Path Utilities
 
@@ -123,6 +129,72 @@ Replace rules also support:
 
 Move rules also support:
 - `target_mode` - `"auto"` (default), `"pointer"`, or `"jsonpath"` to control target interpretation
+
+Rename rules also support:
+- `target_mode` - `"auto"` (default), `"literal"`, or `"jsonpath"` to control target interpretation
+
+## Rename Rules
+
+Rename rules allow you to change object property names in-place:
+
+```python
+from json_remap_engine import create_rename_rule, run_transformer
+
+document = {
+    "services": [
+        {"service": {"id": "svc-1"}, "metadata": {"alias": "auth_service"}}
+    ]
+}
+
+rules = [
+    # Literal rename
+    create_rename_rule("$.services[*].service", "svc"),
+
+    # JSONPath-based rename (derives new name from document)
+    create_rename_rule(
+        "$.services[*].svc",
+        "$.metadata.alias",
+        target_mode="jsonpath"
+    ),
+]
+
+result = run_transformer(document, rules)
+# Result: {"services": [{"auth_service": {"id": "svc-1"}, "metadata": {...}}]}
+```
+
+Key features:
+- Rename object properties without moving values
+- Literal target or JSONPath expression
+- Collision detection (prevents overwriting existing keys)
+- Safety validation (blocks unsafe keys like `__proto__`)
+- JSON Patch `move` operations for RFC compliance
+
+## Output Formats
+
+The transformer supports multiple output formats:
+
+```python
+from json_remap_engine import run_transformer, OutputEncoding
+
+document = {"name": "Alice", "age": 30}
+rules = []
+
+# Default: no encoded output
+result = run_transformer(document, rules)
+# result["document"] contains the transformed data
+
+# JSON pretty (human-readable)
+result = run_transformer(document, rules, {"encoding": OutputEncoding.JSON_PRETTY})
+print(result["output"])  # Pretty-printed JSON string
+
+# JSON compact (minified)
+result = run_transformer(document, rules, {"encoding": OutputEncoding.JSON_COMPACT})
+print(result["output"])  # {"name":"Alice","age":30}
+
+# TOON format (requires: pip install toon-llm)
+result = run_transformer(document, rules, {"encoding": OutputEncoding.TOON})
+print(result["output"])  # TOON-formatted text
+```
 
 ## Development
 

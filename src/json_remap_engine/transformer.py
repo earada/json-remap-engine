@@ -3,7 +3,8 @@
 import copy
 import json
 from collections.abc import Sequence
-from typing import Any, Literal, TypedDict
+from enum import Enum
+from typing import Any, Literal, TypedDict, overload
 
 
 from .jsonpath_compat import evaluate_jsonpath
@@ -12,10 +13,10 @@ from .path_utils import (
     encode_pointer_token,
     simple_json_path_to_pointer,
 )
-from .rules import MoveRule, RemoveRule, ReplaceRule, Rule
+from .rules import MoveRule, RemoveRule, RenameRule, ReplaceRule, Rule
 
 
-Op = Literal["remove", "replace", "move"]
+Op = Literal["remove", "replace", "move", "rename"]
 
 
 class JsonPatchRemove(TypedDict):
@@ -77,6 +78,56 @@ class TransformerResult(TypedDict):
     diagnostics: list[RuleDiagnostic]
     errors: list[str]
     warnings: list[str]
+
+
+class OutputEncoding(str, Enum):
+    """Output encoding formats for transformed documents.
+
+    Attributes:
+        JSON_PRETTY: Human-friendly JSON with indentation (default)
+        JSON_COMPACT: Minified JSON without whitespace
+        TOON: TOON text format (requires toon-llm package)
+    """
+
+    JSON_PRETTY = "json-pretty"
+    JSON_COMPACT = "json-compact"
+    TOON = "toon"
+
+
+# Human-readable descriptions for each encoding
+OUTPUT_ENCODING_DESCRIPTION: dict[OutputEncoding, str] = {
+    OutputEncoding.JSON_PRETTY: "Human-friendly JSON with indentation.",
+    OutputEncoding.JSON_COMPACT: "Minified JSON without whitespace.",
+    OutputEncoding.TOON: "TOON text format using the toon-llm library.",
+}
+
+
+class EncodedOutput(TypedDict):
+    """Extended transformer result with encoded output.
+
+    Attributes:
+        output: The encoded output string
+        encoding: The encoding format used
+        contentType: MIME type of the output
+    """
+
+    output: str
+    encoding: str
+    contentType: Literal["application/json", "text/plain"]
+
+
+class RunTransformerOptions(TypedDict, total=False):
+    """Options for run_transformer function.
+
+    Attributes:
+        encoding: Output encoding format (default: JSON_PRETTY)
+        jsonIndent: Indentation for pretty JSON (default: 2)
+        toonOptions: Options forwarded to TOON encoder
+    """
+
+    encoding: OutputEncoding
+    jsonIndent: int
+    toonOptions: dict[str, Any]
 
 
 # Unsafe keys that should never be used in JSON Pointer operations
@@ -423,6 +474,116 @@ def _resolve_target_pointer(document: Any, rule: MoveRule) -> str | None:
     raise ValueError("Target must start with '/' for JSONPointer or '$' for JSONPath")
 
 
+def _resolve_rename_target_pointer(
+    document: Any, pointer: str, rule: RenameRule
+) -> str | None:
+    """
+    Resolve the target pointer for a rename operation.
+
+    Rename operations change the key name of an object property in-place.
+    The target can be a literal string or a JSONPath expression evaluated
+    against the parent object.
+
+    Args:
+        document: The working document
+        pointer: JSON Pointer to the property being renamed
+        rule: The rename rule
+
+    Returns:
+        New pointer with updated key, or None if operation should be skipped
+
+    Raises:
+        ValueError: For invalid rename operations (root, arrays, collisions, etc.)
+    """
+    parent, key = _get_parent_context(document, pointer)
+
+    # Validation: can't rename root or array elements
+    if parent is None or key is None:
+        raise ValueError("Cannot rename the root document")
+
+    if isinstance(parent, list):
+        raise ValueError("Rename operations can only target object properties")
+
+    # Get and validate target
+    trimmed_target = (rule.get("target", "")).strip()
+    if not trimmed_target:
+        if rule.get("allowEmptyValue"):
+            return None
+        raise ValueError("Rename operations require a target key or JSONPath")
+
+    # Helper to validate and coerce key values
+    def coerce_key(value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Rename target must resolve to a string key")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Rename target must be a non-empty string")
+        return normalized
+
+    # Determine next key based on targetMode
+    target_mode = rule.get("targetMode", "auto")
+    next_key: str | None = None
+
+    if target_mode == "literal":
+        # Literal mode: use target string directly
+        next_key = coerce_key(trimmed_target)
+
+    elif target_mode == "jsonpath" or trimmed_target.startswith("$") or trimmed_target.startswith("@"):
+        # JSONPath mode: evaluate against parent object
+        try:
+            from .jsonpath_compat import evaluate_jsonpath
+            resolved = evaluate_jsonpath(trimmed_target, parent, result_type="value")
+
+            # Filter out undefined values
+            defined_values = [v for v in resolved if v is not None]
+
+            if len(defined_values) == 0:
+                if rule.get("allowEmptyValue"):
+                    return None
+                raise ValueError(
+                    f"Expected JSONPath '{rule['target']}' to resolve to exactly one string key, "
+                    f"but received 0 results"
+                )
+
+            if len(defined_values) != 1:
+                raise ValueError(
+                    f"Expected JSONPath '{rule['target']}' to resolve to exactly one string key, "
+                    f"but received {len(defined_values)} results"
+                )
+
+            next_key = coerce_key(defined_values[0])
+
+        except Exception as e:
+            if rule.get("allowEmptyValue") and "resolve to exactly one string key" in str(e):
+                return None
+            raise
+    else:
+        # Auto mode: treat as literal
+        next_key = coerce_key(trimmed_target)
+
+    if next_key is None:
+        return None
+
+    # Validate new key is safe
+    if next_key in UNSAFE_KEYS:
+        raise ValueError(f"Unsafe pointer segment '{next_key}' is not allowed")
+
+    # No-op if same name
+    if next_key == key:
+        return None
+
+    # Check for sibling key collision
+    if next_key in parent:
+        raise ValueError(f"Property '{next_key}' already exists on the target object")
+
+    # Build new pointer with replaced final token
+    parent_tokens = _split_pointer(pointer)[:-1]
+    next_pointer = _join_pointer([*parent_tokens, next_key])
+    _ensure_pointer_safety(next_pointer)
+
+    return next_pointer
+
+
 def _apply_operation(document: Any, operation: dict[str, Any]) -> Any:
     """Apply a JSON Patch operation to the document."""
     op = operation["op"]
@@ -440,16 +601,48 @@ def _apply_operation(document: Any, operation: dict[str, Any]) -> Any:
     return document
 
 
-def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult:
+@overload
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+) -> TransformerResult:
+    """Run transformer without encoding options."""
+    ...
+
+
+@overload
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+    options: RunTransformerOptions,
+) -> dict[str, Any]:  # TransformerResult & EncodedOutput
+    """Run transformer with encoding options."""
+    ...
+
+
+def run_transformer(
+    input_data: Any,
+    rules: Sequence[Rule],
+    options: RunTransformerOptions | None = None,
+) -> TransformerResult | dict[str, Any]:
     """
     Run the JSON remapping transformer with the given rules.
 
     Args:
         input_data: The input document to transform
         rules: List of transformation rules to apply
+        options: Optional encoding and output options
 
     Returns:
-        TransformerResult with the transformed document and diagnostics
+        TransformerResult with transformed document and diagnostics.
+        If options provided, also includes encoded output string.
+
+    Example:
+        >>> from json_remap_engine import run_transformer, OutputEncoding
+        >>> result = run_transformer(data, rules, {
+        ...     "encoding": OutputEncoding.JSON_COMPACT
+        ... })
+        >>> print(result["output"])  # Minified JSON string
     """
     diagnostics: list[RuleDiagnostic] = []
     errors: list[str] = []
@@ -578,6 +771,38 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
                         f"Rule {rule_index + 1} move target error: {message}"
                     )
 
+            elif rule["op"] == "rename":
+                try:
+                    target_pointer = _resolve_rename_target_pointer(
+                        working_document, pointer, rule  # type: ignore
+                    )
+                    if target_pointer is None:
+                        suppress_no_op_warning = True
+                        continue
+
+                    # Note: diagnostics show 'rename' but JSON Patch uses 'move'
+                    operations.append(
+                        RuleOperationDiagnostic(
+                            matchIndex=match_index,
+                            pointer=pointer,
+                            op="rename",
+                            summary={"op": "move", "from": pointer, "path": target_pointer},
+                            status="skipped",
+                            message=None,
+                        )
+                    )
+                except Exception as e:
+                    message = str(e)
+                    if (
+                        rule.get("allowEmptyValue")
+                        and "resolve to exactly one string key" in message
+                    ):
+                        suppress_no_op_warning = True
+                        continue
+                    rule_errors.append(
+                        f"Rule {rule_index + 1} rename target error: {message}"
+                    )
+
         if (
             not suppress_no_op_warning
             and len(operations) == 0
@@ -620,7 +845,8 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
         errors.extend(rule_errors)
         warnings.extend(rule_warnings)
 
-    return TransformerResult(
+    # Build base result
+    base_result = TransformerResult(
         ok=len(errors) == 0,
         document=working_document,
         operations=applied_operations,
@@ -628,6 +854,36 @@ def run_transformer(input_data: Any, rules: Sequence[Rule]) -> TransformerResult
         errors=errors,
         warnings=warnings,
     )
+
+    # If options provided, add encoded output
+    if options is not None:
+        encoding = options.get("encoding", OutputEncoding.JSON_PRETTY)
+        json_indent = options.get("jsonIndent", 2)
+
+        if encoding == OutputEncoding.JSON_COMPACT:
+            output = json.dumps(working_document, separators=(",", ":"))
+            content_type: Literal["application/json", "text/plain"] = "application/json"
+        elif encoding == OutputEncoding.JSON_PRETTY:
+            output = json.dumps(working_document, indent=json_indent)
+            content_type = "application/json"
+        elif encoding == OutputEncoding.TOON:
+            from .toon import DEFAULT_TOON_OPTIONS, encode_to_toon
+
+            toon_options = options.get("toonOptions", DEFAULT_TOON_OPTIONS)
+            output = encode_to_toon(working_document, toon_options)
+            content_type = "text/plain"
+        else:
+            raise ValueError(f"Unknown encoding: {encoding}")
+
+        # Return extended result with encoded output
+        return {
+            **base_result,
+            "output": output,
+            "encoding": encoding.value,  # Convert enum to string
+            "contentType": content_type,
+        }
+
+    return base_result
 
 
 def format_patch(operations: list[dict[str, Any]], pretty: bool = True) -> str:
@@ -654,9 +910,14 @@ __all__ = [
     "RemoveRule",
     "ReplaceRule",
     "MoveRule",
+    "RenameRule",
     "RuleDiagnostic",
     "RuleOperationDiagnostic",
     "TransformerResult",
     "JsonPatchOperation",
     "Op",
+    "OutputEncoding",
+    "OUTPUT_ENCODING_DESCRIPTION",
+    "EncodedOutput",
+    "RunTransformerOptions",
 ]

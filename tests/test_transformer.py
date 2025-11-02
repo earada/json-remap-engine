@@ -9,6 +9,7 @@ import pytest
 from json_remap_engine import (
     create_move_rule,
     create_remove_rule,
+    create_rename_rule,
     create_replace_rule,
     format_patch,
     run_transformer,
@@ -340,6 +341,178 @@ def test_rejects_move_targets_that_would_mutate_object_prototypes():
     assert any("Unsafe pointer segment" in msg for msg in result["errors"])
     assert result["document"] == source
     assert result["operations"] == []
+
+
+def test_rename_literal_target():
+    """Test renaming with a literal target string."""
+    source = {
+        "summary": {
+            "services": [
+                {"service": {"id": "a1"}, "metadata": {"alias": "service_now"}},
+            ],
+        },
+    }
+
+    rules = [
+        create_rename_rule("$.summary.services[*].service", "service_now", id="rename-service"),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is True
+    assert result["document"] == {
+        "summary": {
+            "services": [
+                {"service_now": {"id": "a1"}, "metadata": {"alias": "service_now"}},
+            ],
+        },
+    }
+    assert result["operations"] == [
+        {"op": "move", "from": "/summary/services/0/service", "path": "/summary/services/0/service_now"},
+    ]
+
+
+def test_rename_jsonpath_target():
+    """Test renaming with JSONPath target evaluated against parent."""
+    source = {
+        "summary": {
+            "services": [
+                {"service": {"id": "a1"}, "metadata": {"safeName": "svc_a1"}},
+            ],
+        },
+    }
+
+    rules = [
+        create_rename_rule(
+            "$.summary.services[*].service",
+            "$.metadata.safeName",
+            id="rename-dynamic",
+            target_mode="jsonpath",
+        ),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is True
+    assert result["document"] == {
+        "summary": {
+            "services": [
+                {"svc_a1": {"id": "a1"}, "metadata": {"safeName": "svc_a1"}},
+            ],
+        },
+    }
+    assert result["operations"] == [
+        {"op": "move", "from": "/summary/services/0/service", "path": "/summary/services/0/svc_a1"},
+    ]
+
+
+def test_rename_collision_error():
+    """Test that renaming fails when target key already exists."""
+    source = {
+        "summary": {
+            "services": [
+                {"service": {"id": "a1"}, "service_now": {"id": "legacy"}},
+            ],
+        },
+    }
+
+    rules = [
+        create_rename_rule("$.summary.services[*].service", "service_now", id="rename-clash"),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is False
+    assert any("rename target error" in err for err in result["errors"])
+    assert any("already exists" in err for err in result["errors"])
+    assert result["operations"] == []
+    assert result["document"] == source  # Document unchanged
+
+
+def test_rename_array_element_error():
+    """Test that renaming array elements is rejected."""
+    source = {"items": [{"name": "foo"}]}
+
+    rules = [
+        create_rename_rule("$.items[0]", "newName", id="rename-array"),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is False
+    assert any("can only target object properties" in err.lower() for err in result["errors"])
+
+
+def test_rename_root_error():
+    """Test that renaming root is rejected."""
+    source = {"name": "root"}
+
+    rules = [
+        create_rename_rule("$", "newRoot", id="rename-root"),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is False
+    assert any("cannot rename the root" in err.lower() for err in result["errors"])
+
+
+def test_rename_unsafe_keys():
+    """Test that unsafe keys are rejected."""
+    source = {"user": {"name": "Alice"}}
+
+    for unsafe_key in ["__proto__", "constructor", "prototype"]:
+        rules = [
+            create_rename_rule("$.user.name", unsafe_key, id="rename-unsafe"),
+        ]
+
+        result = run_transformer(source, rules)
+
+        assert result["ok"] is False
+        assert any("unsafe" in err.lower() for err in result["errors"])
+
+
+def test_rename_allow_empty_value():
+    """Test allowEmptyValue with JSONPath that resolves to nothing."""
+    source = {"user": {"name": "Alice"}}
+
+    rules = [
+        create_rename_rule(
+            "$.user.name",
+            "$.user.nonExistent",
+            id="rename-empty",
+            target_mode="jsonpath",
+            allow_empty_value=True,
+        ),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is True
+    assert result["operations"] == []
+    assert result["document"] == source  # Unchanged
+
+
+def test_rename_diagnostics():
+    """Test that rename operations show 'rename' in diagnostics but 'move' in patch."""
+    source = {"old": "value"}
+
+    rules = [
+        create_rename_rule("$.old", "new", id="test-rename"),
+    ]
+
+    result = run_transformer(source, rules)
+
+    assert result["ok"] is True
+
+    # Diagnostics should show 'rename'
+    assert result["diagnostics"][0]["op"] == "rename"
+    assert result["diagnostics"][0]["operations"][0]["op"] == "rename"
+
+    # But JSON Patch operation should show 'move'
+    assert result["operations"][0]["op"] == "move"
+    assert result["operations"][0]["from"] == "/old"
+    assert result["operations"][0]["path"] == "/new"
 
 
 if __name__ == "__main__":
